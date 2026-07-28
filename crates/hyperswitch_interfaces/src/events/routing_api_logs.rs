@@ -17,6 +17,8 @@ pub enum RoutingEngine {
     IntelligentRouter,
     /// Decision engine for routing
     DecisionEngine,
+    /// In-process static rule evaluation (Euclid), including BIN based routing
+    Hyperswitch,
 }
 
 /// Method type enum
@@ -27,6 +29,8 @@ pub enum ApiMethod {
     Grpc,
     /// Rest call
     Rest(Method),
+    /// No outbound call; the decision was made in process
+    Internal,
 }
 
 impl fmt::Display for ApiMethod {
@@ -34,6 +38,7 @@ impl fmt::Display for ApiMethod {
         match self {
             Self::Grpc => write!(f, "Grpc"),
             Self::Rest(method) => write!(f, "Rest ({method})"),
+            Self::Internal => write!(f, "Internal"),
         }
     }
 }
@@ -58,6 +63,9 @@ pub struct RoutingEvent {
     request_id: String,
     routing_engine: RoutingEngine,
     routing_approach: Option<String>,
+    /// Name of the routing rule that matched, when the decision came from rule
+    /// evaluation. `None` when no rule matched or the engine is not rule based.
+    rule_name: Option<String>,
 }
 
 impl RoutingEvent {
@@ -96,6 +104,7 @@ impl RoutingEvent {
             routing_engine,
             payment_connector: None,
             routing_approach: None,
+            rule_name: None,
         }
     }
 
@@ -162,6 +171,11 @@ impl RoutingEvent {
     /// set routing approach
     pub fn set_routing_approach(&mut self, approach: String) {
         self.routing_approach = Some(approach);
+    }
+
+    /// set the name of the routing rule that produced this decision
+    pub fn set_rule_name(&mut self, rule_name: Option<String>) {
+        self.rule_name = rule_name;
     }
 
     /// Returns the request ID of the event.

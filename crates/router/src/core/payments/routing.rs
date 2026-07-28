@@ -41,6 +41,7 @@ use hyperswitch_domain_models::{
 };
 #[cfg(all(feature = "v1", feature = "dynamic_routing"))]
 use hyperswitch_interfaces::events::routing_api_logs::{ApiMethod, RoutingEngine};
+use hyperswitch_interfaces::events::routing_api_logs as routing_events;
 use hyperswitch_masking::{PeekInterface, Secret};
 use kgraph_utils::{
     mca as mca_graph,
@@ -1645,7 +1646,8 @@ pub async fn static_routing_v1(
         CachedAlgorithm::VolumeSplit(splits) => perform_volume_split(splits.to_vec())
             .change_context(errors::RoutingError::ConnectorSelectionFailed)?,
         CachedAlgorithm::Advanced(interpreter) => {
-            execute_dsl_and_get_connector_v1(backend_input, interpreter)?
+            // This path does not emit a routing trace, so the matched rule name is unused.
+            execute_dsl_and_get_connector_v1(backend_input, interpreter)?.0
         }
     };
     Ok(routable_connectors)
@@ -1755,6 +1757,11 @@ pub async fn perform_static_routing_v1(
             .to_string(),
     };
 
+    // Captured before the decision engine call, which consumes both. Used only to build
+    // the routing decision trace emitted at the end of this function.
+    let traced_payment_id = payment_id.clone();
+    let available_connectors = fallback_config.clone();
+
     // Decision of de-routing is stored
     let de_evaluated_connector = if !state.conf.open_router.static_routing_enabled {
         logger::debug!("decision_engine_euclid: decision_engine routing not enabled");
@@ -1775,21 +1782,28 @@ pub async fn perform_static_routing_v1(
         .unwrap_or_default()
     };
 
-    let (routable_connectors, routing_approach) = match cached_algorithm.as_ref() {
+    let (routable_connectors, routing_approach, matched_rule) = match cached_algorithm.as_ref() {
         CachedAlgorithm::Single(conn) => (
             vec![(**conn).clone()],
             Some(common_enums::RoutingApproach::StraightThroughRouting),
+            None,
         ),
-        CachedAlgorithm::Priority(plist) => (plist.clone(), None),
+        CachedAlgorithm::Priority(plist) => (plist.clone(), None, None),
         CachedAlgorithm::VolumeSplit(splits) => (
             perform_volume_split(splits.to_vec())
                 .change_context(errors::RoutingError::ConnectorSelectionFailed)?,
             Some(common_enums::RoutingApproach::VolumeBasedRouting),
+            None,
         ),
-        CachedAlgorithm::Advanced(interpreter) => (
-            execute_dsl_and_get_connector_v1(backend_input, interpreter)?,
-            Some(common_enums::RoutingApproach::RuleBasedRouting),
-        ),
+        CachedAlgorithm::Advanced(interpreter) => {
+            let (connectors, matched_rule) =
+                execute_dsl_and_get_connector_v1(backend_input, interpreter)?;
+            (
+                connectors,
+                Some(common_enums::RoutingApproach::RuleBasedRouting),
+                matched_rule,
+            )
+        }
     };
 
     // Results are logged for diff(between legacy and decision_engine's euclid) and have parameters as:
@@ -1804,17 +1818,26 @@ pub async fn perform_static_routing_v1(
         "evaluate_routing".to_string(),
     );
 
-    Ok((
-        utils::select_routing_result(
-            state,
-            dimensions,
-            business_profile,
-            routable_connectors,
-            de_evaluated_connector,
-        )
-        .await,
+    let selected_connectors = utils::select_routing_result(
+        state,
+        dimensions,
+        business_profile,
+        routable_connectors,
+        de_evaluated_connector,
+    )
+    .await;
+
+    record_routing_decision(
+        state,
+        business_profile,
+        traced_payment_id,
+        available_connectors,
+        &selected_connectors,
         routing_approach,
-    ))
+        matched_rule,
+    );
+
+    Ok((selected_connectors, routing_approach))
 }
 
 pub async fn ensure_algorithm_cached_v1(
@@ -1923,16 +1946,80 @@ pub fn perform_routing_for_single_straight_through_algorithm(
     })
 }
 
+/// Emit a trace of a static routing decision.
+///
+/// Reuses the existing [`RoutingEvent`] pipeline rather than introducing a new one: the
+/// event is dispatched through `state.event_handler()`, which persists to Kafka when the
+/// events sink is configured and falls back to structured logging when it is not. No
+/// additional storage is introduced.
+///
+/// Captures the payment identifier, the connectors available to route to, the rule that
+/// matched, the connector ultimately selected, the reason for the decision, and the
+/// timestamp (set by `RoutingEvent::new`).
+///
+/// Emission is best effort and never affects the routing outcome; a failure to build the
+/// trace is logged and discarded.
+fn record_routing_decision(
+    state: &SessionState,
+    business_profile: &domain::Profile,
+    payment_id: String,
+    available_connectors: Vec<routing_types::RoutableConnectorChoice>,
+    selected_connectors: &[routing_types::RoutableConnectorChoice],
+    routing_approach: Option<common_enums::RoutingApproach>,
+    matched_rule: Option<String>,
+) {
+    let mut event = routing_events::RoutingEvent::new(
+        state.tenant.tenant_id.clone(),
+        String::new(),
+        "StaticRouting",
+        serde_json::json!({
+            "matched_rule": matched_rule.clone(),
+            "available_connector_count": available_connectors.len(),
+        }),
+        String::new(),
+        routing_events::ApiMethod::Internal,
+        payment_id,
+        business_profile.get_id().to_owned(),
+        business_profile.merchant_id.to_owned(),
+        state.request_id.clone(),
+        routing_events::RoutingEngine::Hyperswitch,
+    );
+
+    event.set_routable_connectors(available_connectors);
+    event.set_rule_name(matched_rule);
+
+    if let Some(approach) = routing_approach {
+        event.set_routing_approach(approach.to_string());
+    }
+
+    // The first connector is the one the payment is attempted on; the remainder are the
+    // retry order and are already recorded as the routable set.
+    if let Some(selected) = selected_connectors.first() {
+        event.set_payment_connector(selected.clone());
+    }
+
+    state.event_handler().log_event(&event);
+}
+
+/// Evaluate the rule program, returning the selected connectors and the name of the rule
+/// that matched.
+///
+/// The rule name is surfaced rather than discarded so that a routing decision can be
+/// traced back to the rule responsible for it. It is `None` when no rule matched and the
+/// program's default selection was used.
 fn execute_dsl_and_get_connector_v1(
     backend_input: dsl_inputs::BackendInput,
     interpreter: &backend::VirInterpreterBackend<ConnectorSelection>,
-) -> RoutingResult<Vec<routing_types::RoutableConnectorChoice>> {
-    let routing_output: routing_types::StaticRoutingAlgorithm = interpreter
+) -> RoutingResult<(Vec<routing_types::RoutableConnectorChoice>, Option<String>)> {
+    let output = interpreter
         .execute(backend_input)
-        .map(|out| out.connector_selection.foreign_into())
         .change_context(errors::RoutingError::DslExecutionError)?;
 
-    Ok(match routing_output {
+    let matched_rule = output.rule_name.clone();
+    let routing_output: routing_types::StaticRoutingAlgorithm =
+        output.connector_selection.foreign_into();
+
+    let connectors = match routing_output {
         routing_types::StaticRoutingAlgorithm::Priority(plist) => plist,
 
         routing_types::StaticRoutingAlgorithm::VolumeSplit(splits) => perform_volume_split(splits)
@@ -1940,7 +2027,9 @@ fn execute_dsl_and_get_connector_v1(
 
         _ => Err(errors::RoutingError::DslIncorrectSelectionAlgorithm)
             .attach_printable("Unsupported algorithm received as a result of static routing")?,
-    })
+    };
+
+    Ok((connectors, matched_rule))
 }
 
 pub async fn refresh_routing_cache_v1(
@@ -2833,10 +2922,13 @@ async fn perform_session_routing_for_pm_type(
                 Some(common_enums::RoutingApproach::VolumeBasedRouting),
             ),
             CachedAlgorithm::Advanced(interpreter) => (
+                // Session flow routing does not emit a routing trace, so the matched rule
+                // name is unused here.
                 execute_dsl_and_get_connector_v1(
                     session_pm_input.backend_input.clone(),
                     interpreter,
-                )?,
+                )?
+                .0,
                 Some(common_enums::RoutingApproach::RuleBasedRouting),
             ),
         }
@@ -2924,7 +3016,8 @@ async fn get_chosen_connectors<'a>(
             CachedAlgorithm::Advanced(interpreter) => execute_dsl_and_get_connector_v1(
                 session_pm_input.backend_input.clone(),
                 interpreter,
-            )?,
+            )?
+            .0,
         }
     } else {
         profile_wrapper

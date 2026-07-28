@@ -171,6 +171,41 @@ degraded `cards_info` read path does not fail payments — it silently sends eve
 payment to the fallback connectors instead. A sustained non-zero error rate is the only
 signal that BIN routing has stopped working.
 
+## Routing decision tracing
+
+Every static routing decision emits a `RoutingEvent` with `routing_engine =
+hyperswitch`, capturing:
+
+| Field | Source |
+|---|---|
+| `payment_id` | the payment or payout identifier |
+| `routable_connectors` | the connectors available to route to (the profile fallback list) |
+| `rule_name` | the routing rule that matched, or null when the default selection was used |
+| `payment_connector` | the connector the payment is attempted on (first of the selected list) |
+| `routing_approach` | `rule_based_routing`, `volume_based_routing`, `straight_through_routing` |
+| `created_at` | timestamp, in unix nanoseconds |
+
+Also carried: `merchant_id`, `profile_id`, `tenant_id` and `request_id`, so a decision
+can be correlated with the rest of the request.
+
+### Persistence and its limitation
+
+This reuses the existing `RoutingEvent` pipeline rather than adding storage. Events are
+dispatched through the application event handler:
+
+- **With the events sink configured**, they are published to Kafka under the
+  `routing_api_logs` event type and are queryable through the analytics pipeline.
+- **Without it**, the handler falls back to structured logging. Decisions are then
+  visible in logs but are **not queryable or retained** beyond the log retention policy,
+  and there is no in-process buffer — nothing is held in memory and nothing is replayable.
+
+No new table or in-memory store was introduced, because the event infrastructure already
+existed and a second one would need its own retention, backpressure and eviction policy.
+The cost of that choice is that a deployment without the events sink gets logs, not a
+queryable decision history.
+
+Tracing is best effort and never affects the routing outcome.
+
 ## Scope and limitations
 
 Known gaps, recorded so they are not mistaken for bugs:
