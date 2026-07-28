@@ -126,6 +126,57 @@ fn parse_program(raw: &str) -> ast::Program<ConnectorSelection> {
     serde_json::from_str(raw).expect("rule program should deserialise")
 }
 
+/// Build a program with a single rule matching one card network.
+///
+/// Used by the cases that vary only the network or the selected connectors, so those
+/// tests do not each carry a full copy of the JSON.
+fn single_network_program(network: &str, connectors: &[&str]) -> String {
+    let selection = connectors
+        .iter()
+        .map(|connector| format!(r#"{{"connector":"{connector}","merchant_connector_id":null}}"#))
+        .collect::<Vec<_>>()
+        .join(",");
+
+    format!(
+        r#"{{
+            "defaultSelection": {{ "type": "priority", "data": [] }},
+            "rules": [
+                {{
+                    "name": "single_network_rule",
+                    "connectorSelection": {{ "type": "priority", "data": [{selection}] }},
+                    "statements": [
+                        {{
+                            "condition": [
+                                {{
+                                    "lhs": "card_network",
+                                    "comparison": "equal",
+                                    "value": {{ "type": "enum_variant", "value": "{network}" }},
+                                    "metadata": {{}}
+                                }}
+                            ],
+                            "nested": null
+                        }}
+                    ]
+                }}
+            ],
+            "metadata": {{}}
+        }}"#
+    )
+}
+
+/// Attempt to build an interpreter, surfacing parse and lowering failures separately.
+///
+/// Failure-case tests use this to assert that a bad rule program is *rejected*, not that
+/// it panics or silently evaluates to something arbitrary.
+fn try_build(raw: &str) -> Result<(), String> {
+    let program: ast::Program<ConnectorSelection> =
+        serde_json::from_str(raw).map_err(|error| format!("parse: {error}"))?;
+
+    VirInterpreterBackend::<ConnectorSelection>::with_program(program)
+        .map(|_| ())
+        .map_err(|error| format!("lowering: {error:?}"))
+}
+
 /// A minimal routing input carrying only the card network under test.
 ///
 /// Every other field is left unset so that a failing assertion can only be caused by the
@@ -256,6 +307,230 @@ fn matched_rule_is_reported_by_name() {
         .expect("rule evaluation should succeed");
 
     assert_eq!(output.rule_name.as_deref(), Some("rupay_to_razorpay"));
+}
+
+// ---------------------------------------------------------------------------
+// Happy path
+// ---------------------------------------------------------------------------
+
+#[test]
+fn priority_order_is_preserved() {
+    let program = single_network_program("RuPay", &["razorpay", "stripe"]);
+
+    let connectors = selected_connectors(&program, Some(CardNetwork::RuPay));
+
+    assert_eq!(
+        connectors,
+        vec!["razorpay".to_string(), "stripe".to_string()],
+        "connector order is the retry order and must survive evaluation unchanged"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Edge cases
+// ---------------------------------------------------------------------------
+
+#[test]
+fn statements_within_a_rule_are_disjunctive() {
+    // Two separate statements, not two conditions in one statement: the rule fires if
+    // either holds.
+    const PROGRAM: &str = r#"{
+        "defaultSelection": { "type": "priority", "data": [] },
+        "rules": [
+            {
+                "name": "either_network",
+                "connectorSelection": {
+                    "type": "priority",
+                    "data": [{ "connector": "stripe", "merchant_connector_id": null }]
+                },
+                "statements": [
+                    {
+                        "condition": [
+                            {
+                                "lhs": "card_network",
+                                "comparison": "equal",
+                                "value": { "type": "enum_variant", "value": "Visa" },
+                                "metadata": {}
+                            }
+                        ],
+                        "nested": null
+                    },
+                    {
+                        "condition": [
+                            {
+                                "lhs": "card_network",
+                                "comparison": "equal",
+                                "value": { "type": "enum_variant", "value": "Mastercard" },
+                                "metadata": {}
+                            }
+                        ],
+                        "nested": null
+                    }
+                ]
+            }
+        ],
+        "metadata": {}
+    }"#;
+
+    assert_eq!(
+        selected_connectors(PROGRAM, Some(CardNetwork::Visa)),
+        vec!["stripe".to_string()]
+    );
+    assert_eq!(
+        selected_connectors(PROGRAM, Some(CardNetwork::Mastercard)),
+        vec!["stripe".to_string()]
+    );
+    assert!(selected_connectors(PROGRAM, Some(CardNetwork::RuPay)).is_empty());
+}
+
+#[test]
+fn nested_conditions_require_both_levels() {
+    // The outer condition must hold *and* at least one nested statement must hold.
+    // Here the nested level contradicts the outer, so the rule can never fire.
+    const PROGRAM: &str = r#"{
+        "defaultSelection": { "type": "priority", "data": [] },
+        "rules": [
+            {
+                "name": "unsatisfiable_nesting",
+                "connectorSelection": {
+                    "type": "priority",
+                    "data": [{ "connector": "stripe", "merchant_connector_id": null }]
+                },
+                "statements": [
+                    {
+                        "condition": [
+                            {
+                                "lhs": "card_network",
+                                "comparison": "equal",
+                                "value": { "type": "enum_variant", "value": "Visa" },
+                                "metadata": {}
+                            }
+                        ],
+                        "nested": [
+                            {
+                                "condition": [
+                                    {
+                                        "lhs": "card_network",
+                                        "comparison": "equal",
+                                        "value": { "type": "enum_variant", "value": "RuPay" },
+                                        "metadata": {}
+                                    }
+                                ],
+                                "nested": null
+                            }
+                        ]
+                    }
+                ]
+            }
+        ],
+        "metadata": {}
+    }"#;
+
+    assert!(
+        selected_connectors(PROGRAM, Some(CardNetwork::Visa)).is_empty(),
+        "a nested condition that contradicts its parent must not select a connector"
+    );
+}
+
+#[test]
+fn volume_split_selection_is_supported() {
+    const PROGRAM: &str = r#"{
+        "defaultSelection": { "type": "priority", "data": [] },
+        "rules": [
+            {
+                "name": "rupay_split",
+                "connectorSelection": {
+                    "type": "volume_split",
+                    "data": [
+                        {
+                            "connector": {
+                                "connector": "razorpay",
+                                "merchant_connector_id": null
+                            },
+                            "split": 100
+                        }
+                    ]
+                },
+                "statements": [
+                    {
+                        "condition": [
+                            {
+                                "lhs": "card_network",
+                                "comparison": "equal",
+                                "value": { "type": "enum_variant", "value": "RuPay" },
+                                "metadata": {}
+                            }
+                        ],
+                        "nested": null
+                    }
+                ]
+            }
+        ],
+        "metadata": {}
+    }"#;
+
+    assert_eq!(
+        selected_connectors(PROGRAM, Some(CardNetwork::RuPay)),
+        vec!["razorpay".to_string()],
+        "a BIN rule may emit a volume split rather than a priority list"
+    );
+}
+
+#[test]
+fn a_program_with_no_rules_yields_the_default() {
+    const PROGRAM: &str = r#"{
+        "defaultSelection": { "type": "priority", "data": [] },
+        "rules": [],
+        "metadata": {}
+    }"#;
+
+    assert!(
+        selected_connectors(PROGRAM, Some(CardNetwork::RuPay)).is_empty(),
+        "an empty rule set must defer to the profile fallback, not error"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Failure cases
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_misspelled_card_network_is_rejected_at_lowering() {
+    // Network names are matched case-sensitively against the CardNetwork enum. "Rupay"
+    // is not "RuPay", and must be refused rather than silently never matching.
+    let program = single_network_program("Rupay", &["razorpay"]);
+
+    let error = try_build(&program).expect_err("a misspelled network must be rejected");
+
+    assert!(
+        error.starts_with("lowering:"),
+        "expected a lowering failure, got: {error}"
+    );
+}
+
+#[test]
+fn an_unknown_connector_is_rejected_at_parse() {
+    let program = single_network_program("RuPay", &["not_a_real_connector"]);
+
+    let error = try_build(&program).expect_err("an unknown connector must be rejected");
+
+    assert!(
+        error.starts_with("parse:"),
+        "expected a deserialisation failure, got: {error}"
+    );
+}
+
+#[test]
+fn a_structurally_invalid_program_is_rejected() {
+    // Missing the required `defaultSelection` field.
+    const PROGRAM: &str = r#"{ "rules": [], "metadata": {} }"#;
+
+    let error = try_build(PROGRAM).expect_err("a malformed program must be rejected");
+
+    assert!(
+        error.starts_with("parse:"),
+        "expected a deserialisation failure, got: {error}"
+    );
 }
 
 #[test]

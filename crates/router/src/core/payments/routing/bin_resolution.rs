@@ -162,9 +162,24 @@ mod tests {
 
     #[test]
     fn rejects_non_numeric_iins() {
+        // Each of these is exactly six bytes, so the length check passes and the digit
+        // check is what must reject them. A multi-byte string would be rejected on length
+        // alone and would not exercise this path.
         assert!(!is_supported_iin("4111a1"));
         assert!(!is_supported_iin("4111 11"));
-        assert!(!is_supported_iin("４１１１１１"));
+        assert!(!is_supported_iin("41-111"));
+        assert!(!is_supported_iin("+11111"));
+    }
+
+    #[test]
+    fn rejects_multibyte_input_on_length() {
+        // `str::len` counts bytes, so full-width digits are six characters but eighteen
+        // bytes. The outcome is correct either way; this documents which check catches it.
+        let full_width = "４１１１１１";
+
+        assert_eq!(full_width.chars().count(), 6);
+        assert_ne!(full_width.len(), 6);
+        assert!(!is_supported_iin(full_width));
     }
 
     #[test]
