@@ -1,0 +1,181 @@
+# BIN-based connector routing
+
+Route payments to different connectors based on the card's issuing network, where that
+network is derived from the card BIN (IIN).
+
+The worked example throughout is the one this feature was built against:
+
+| Card network | Connector |
+|---|---|
+| RuPay | Razorpay |
+| Visa, Mastercard | Stripe |
+| anything else, or unknown | profile default connectors |
+
+## How it works
+
+Routing rules already support a `card_network` predicate. What they could not previously
+rely on is the network being *present*: it is taken from the payment method data, and a
+payment that arrives with only a card number carries no network, so a `card_network` rule
+never matches.
+
+This feature closes that gap with an enrichment step. Before the rule program is
+evaluated, if the routing input has no card network, the card's IIN is looked up in the
+`cards_info` table and the resulting network is written onto the input. The rule engine
+itself is unchanged.
+
+```
+payment method data
+      │
+      ├─ card network present? ──yes──►  use it (no lookup, no I/O)
+      │
+      └─ no ──► take the 6-digit BIN (or the 8-digit extended BIN)
+                     │
+                     └─► cards_info lookup
+                             ├─ hit  ──► card network populated
+                             └─ miss / store error ──► left unset
+      │
+      ▼
+  rule evaluation  ──► eligibility filter ──► profile fallback appended
+```
+
+A lookup miss or a store error is never fatal. The network is simply left unset, no rule
+matches, and connector selection falls through to the profile defaults — which is exactly
+the behaviour required for an unknown BIN.
+
+## Enabling it
+
+Nothing is enabled by code. The feature is switched on by data, in two steps.
+
+### 1. Seed the BIN data
+
+The lookup reads the `cards_info` table, keyed on `card_iin`. Entries must be **exactly 6
+or 8 digits**. Use the existing cards info endpoints, or insert directly for local
+testing.
+
+Each row needs at minimum a `card_iin` and a `card_network`. Useful test BINs:
+
+| `card_iin` | `card_network` | Notes |
+|---|---|---|
+| `652855` | `RuPay` | routes to Razorpay |
+| `411111` | `Visa` | routes to Stripe |
+| `551234` | `Mastercard` | routes to Stripe |
+
+An IIN absent from the table exercises the unknown-BIN path.
+
+### 2. Create and link the routing rule
+
+Create an `advanced` routing algorithm through the routing API, then link and activate it
+for the profile. The rule program:
+
+```json
+{
+  "defaultSelection": { "type": "priority", "data": [] },
+  "rules": [
+    {
+      "name": "rupay_to_razorpay",
+      "connectorSelection": {
+        "type": "priority",
+        "data": [{ "connector": "razorpay", "merchant_connector_id": null }]
+      },
+      "statements": [
+        {
+          "condition": [
+            {
+              "lhs": "card_network",
+              "comparison": "equal",
+              "value": { "type": "enum_variant", "value": "RuPay" },
+              "metadata": {}
+            }
+          ],
+          "nested": null
+        }
+      ]
+    },
+    {
+      "name": "visa_mastercard_to_stripe",
+      "connectorSelection": {
+        "type": "priority",
+        "data": [{ "connector": "stripe", "merchant_connector_id": null }]
+      },
+      "statements": [
+        {
+          "condition": [
+            {
+              "lhs": "card_network",
+              "comparison": "equal",
+              "value": { "type": "enum_variant_array", "value": ["Visa", "Mastercard"] },
+              "metadata": {}
+            }
+          ],
+          "nested": null
+        }
+      ]
+    }
+  ],
+  "metadata": {}
+}
+```
+
+Two details that matter:
+
+- **Network names are case-sensitive** and must match the `CardNetwork` enum variants
+  exactly: `RuPay`, `Visa`, `Mastercard` — not `rupay`, and not `MasterCard`.
+- **`defaultSelection` is deliberately empty.** Leaving it empty is what makes an
+  unmatched card fall through to the profile default connectors. Putting connectors here
+  instead would bypass the fallback path and the eligibility filter that runs before it.
+
+Razorpay and Stripe must also be configured as merchant connector accounts on the
+profile, and the profile must have default connectors set for the fallback to have
+somewhere to go.
+
+## Verifying
+
+Rule evaluation is covered by unit tests that need no database or network:
+
+```bash
+cargo test -p router --no-default-features --features v1,redis-rs bin_routing
+cargo test -p router --no-default-features --features v1,redis-rs bin_resolution
+```
+
+They assert the selected connector and its order for RuPay, Visa and Mastercard, plus the
+no-match and absent-network cases, rule ordering, and a serde round trip of the stored
+program.
+
+End to end, the routing decision is traceable in the logs: the enrichment step records
+whether a network was resolved, and the existing routing log records the final connector
+list for the same request. The BIN itself is **not** logged — only its length and the
+lookup outcome — because it is card data.
+
+## Scope and limitations
+
+Known gaps, recorded so they are not mistaken for bugs:
+
+- **v1 payments are not enriched yet.** Enrichment runs in `perform_static_routing_v1`,
+  which serves the v2 payment path and payouts. The v1 payment path builds its own
+  routing input in `choose_connector` and reaches routing through
+  `static_dynamic_routing_v1_for_payments`, bypassing that function. BIN routing
+  therefore has no effect on v1 payments until a second enrichment call site is added.
+- **BIN ranges are not supported.** Rules match a resolved *network*, not a BIN range
+  such as `411111-411199`. The `card_bin` DSL key is a string value, and the interpreter
+  only supports ordering comparisons on numeric keys, so ranges would require a new
+  numeric DSL key.
+- **The eligibility and fallback stages are not enriched.** Those stages build their own
+  routing input for constraint-graph filtering. They decide which connectors *can* serve
+  a payment method, not which is preferred, so the card network is not needed there.
+- **One lookup per payment, at most.** The 6-digit BIN is tried first and the 8-digit
+  extended BIN only if the 6-digit one is absent. A merchant whose `cards_info` rows are
+  keyed on 8 digits while the payment carries a 6-digit BIN will miss.
+- **Payouts are unaffected in practice.** They pass through the same code but carry no
+  card, so enrichment is a no-op.
+- **The Decision Engine comparison path is unaffected.** This feature introduces no new
+  DSL predicate — it reuses `card_network`, which both the local rule engine and the
+  remote decision engine already understand — so the shadow-mode result comparison sees
+  no new vocabulary.
+
+## Related
+
+- Routing configuration API — `crates/router/src/core/routing.rs`
+- Rule evaluation — `crates/router/src/core/payments/routing.rs`
+- BIN resolution — `crates/router/src/core/payments/routing/bin_resolution.rs`
+- The rule DSL — `crates/euclid/`
+- BIN data — `crates/router/src/core/cards_info.rs`

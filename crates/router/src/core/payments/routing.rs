@@ -1,5 +1,7 @@
 use hyperswitch_domain_models::mandates;
 pub mod bin_resolution;
+#[cfg(test)]
+mod bin_routing_tests;
 mod transformers;
 pub mod utils;
 #[cfg(all(feature = "v1", feature = "dynamic_routing"))]
@@ -1723,8 +1725,17 @@ pub async fn perform_static_routing_v1(
             .or_else(|| backend_input.payment.extended_card_bin.clone());
 
         if let Some(card_iin) = card_iin {
-            backend_input.payment_method.card_network =
+            let resolved_network =
                 bin_resolution::resolve_card_network(state, None, Some(&card_iin)).await;
+
+            // The resolved network is a routing input and is safe to record; the BIN it was
+            // derived from is card data and is deliberately not logged here or in the helper.
+            logger::debug!(
+                card_network = ?resolved_network,
+                "bin_routing: card network enrichment completed for routing input"
+            );
+
+            backend_input.payment_method.card_network = resolved_network;
         }
     }
 

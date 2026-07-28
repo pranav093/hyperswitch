@@ -10888,8 +10888,38 @@ where
             "euclid: make_dsl_input failed, falling back"
         );
     }) {
-        Ok(backend_input) => {
+        Ok(mut backend_input) => {
             let transaction_type = enums::TransactionType::Payment;
+
+            // Mirrors the enrichment performed in `perform_static_routing_v1`, which this
+            // path does not go through. Routing rules can discriminate on the card network,
+            // but the payment method data does not always carry one; when it is absent it is
+            // derived from the card BIN so that network-based rules are evaluable. Skipped
+            // entirely when the network is already known or no BIN is available, so the
+            // common path performs no additional I/O.
+            if backend_input.payment_method.card_network.is_none() {
+                let card_iin = backend_input
+                    .payment
+                    .card_bin
+                    .clone()
+                    .or_else(|| backend_input.payment.extended_card_bin.clone());
+
+                if let Some(card_iin) = card_iin {
+                    let resolved_network = routing::bin_resolution::resolve_card_network(
+                        state,
+                        None,
+                        Some(&card_iin),
+                    )
+                    .await;
+
+                    logger::debug!(
+                        card_network = ?resolved_network,
+                        "bin_routing: card network enrichment completed for routing input"
+                    );
+
+                    backend_input.payment_method.card_network = resolved_network;
+                }
+            }
 
             if should_call_connector(operation, payment_data, call_connector_action) {
                 Some(match connector_choice {
