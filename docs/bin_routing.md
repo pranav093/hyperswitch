@@ -171,6 +171,35 @@ degraded `cards_info` read path does not fail payments — it silently sends eve
 payment to the fallback connectors instead. A sustained non-zero error rate is the only
 signal that BIN routing has stopped working.
 
+### The decision log line
+
+Every static routing decision emits one structured line at `info`:
+
+```
+euclid_routing: static routing decision
+    payment_id                 = pay_...
+    routing_approach           = Some(RuleBasedRouting)
+    decision_reason            = rule_matched
+    matched_rule               = Some("rupay_to_razorpay")
+    selected_connector         = Some(Razorpay)
+    available_connector_count  = 3
+    selected_connector_count   = 1
+    execution_time_ms          = 4
+```
+
+`decision_reason` is a fixed set of values, not merchant-defined text, so it is safe to
+group by: `rule_matched`, `no_rule_matched_default_selection`, `volume_split`,
+`straight_through`, `priority_list`, `other`.
+
+Alongside it, `static_routing_decision_time` records the wall-clock time to reach the
+decision, including any BIN lookup and the decision engine comparison. Watch it after
+enabling BIN routing on a profile — that flag adds a database read to the path this
+histogram measures.
+
+**No sensitive data is logged.** The line carries identifiers, connector names, counts
+and timings only. No card number, BIN, customer, or payment method data appears in it,
+and the BIN is likewise excluded from the enrichment logs described above.
+
 ## Routing decision tracing
 
 Every static routing decision emits a `RoutingEvent` with `routing_engine =

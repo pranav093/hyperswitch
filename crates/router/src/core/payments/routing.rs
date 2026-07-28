@@ -8,7 +8,9 @@ pub mod utils;
 use std::collections::hash_map;
 #[cfg(all(feature = "v1", feature = "dynamic_routing"))]
 use std::hash::{Hash, Hasher};
-use std::{collections::HashMap, future::Future, pin::Pin, str::FromStr, sync::Arc};
+use std::{
+    collections::HashMap, future::Future, pin::Pin, str::FromStr, sync::Arc, time::Instant,
+};
 
 #[cfg(feature = "v1")]
 use api_models::open_router::{self as or_types, DecidedGateway, OpenRouterDecideGatewayRequest};
@@ -67,7 +69,7 @@ use crate::routes::app::SessionStateInfo;
 use crate::{
     core::{
         configs::dimension_state,
-        errors, errors as oss_errors,
+        errors, errors as oss_errors, metrics,
         payments::{
             routing::utils::DecisionEngineApiHandler, OperationSessionGetters,
             OperationSessionSetters,
@@ -1665,6 +1667,7 @@ pub async fn perform_static_routing_v1(
     Option<common_enums::RoutingApproach>,
 )> {
     logger::debug!("euclid_routing: performing routing for connector selection");
+    let decision_started_at = Instant::now();
     let get_merchant_fallback_config = || async {
         #[cfg(feature = "v1")]
         return routing::helpers::get_merchant_default_config(
@@ -1833,8 +1836,11 @@ pub async fn perform_static_routing_v1(
         traced_payment_id,
         available_connectors,
         &selected_connectors,
-        routing_approach,
+        // `RoutingApproach` carries an `Other(String)` variant and so is not `Copy`; the
+        // original is still needed for the return value below.
+        routing_approach.clone(),
         matched_rule,
+        decision_started_at.elapsed(),
     );
 
     Ok((selected_connectors, routing_approach))
@@ -1946,6 +1952,29 @@ pub fn perform_routing_for_single_straight_through_algorithm(
     })
 }
 
+/// A stable, low-cardinality description of why a routing decision came out as it did.
+///
+/// Kept as `&'static str` so it is safe to use as a log field and, if needed later, as a
+/// metric attribute without risking cardinality blow-up from merchant-defined rule names.
+fn decision_reason(
+    routing_approach: Option<&common_enums::RoutingApproach>,
+    matched_rule: Option<&str>,
+) -> &'static str {
+    match routing_approach {
+        Some(common_enums::RoutingApproach::RuleBasedRouting) => {
+            if matched_rule.is_some() {
+                "rule_matched"
+            } else {
+                "no_rule_matched_default_selection"
+            }
+        }
+        Some(common_enums::RoutingApproach::VolumeBasedRouting) => "volume_split",
+        Some(common_enums::RoutingApproach::StraightThroughRouting) => "straight_through",
+        Some(_) => "other",
+        None => "priority_list",
+    }
+}
+
 /// Emit a trace of a static routing decision.
 ///
 /// Reuses the existing [`RoutingEvent`] pipeline rather than introducing a new one: the
@@ -1959,6 +1988,7 @@ pub fn perform_routing_for_single_straight_through_algorithm(
 ///
 /// Emission is best effort and never affects the routing outcome; a failure to build the
 /// trace is logged and discarded.
+#[allow(clippy::too_many_arguments)]
 fn record_routing_decision(
     state: &SessionState,
     business_profile: &domain::Profile,
@@ -1967,7 +1997,24 @@ fn record_routing_decision(
     selected_connectors: &[routing_types::RoutableConnectorChoice],
     routing_approach: Option<common_enums::RoutingApproach>,
     matched_rule: Option<String>,
+    execution_time: std::time::Duration,
 ) {
+    // One structured summary line per routing decision. Only identifiers, connector names
+    // and the decision shape are recorded; no card, customer or payment method data.
+    logger::info!(
+        payment_id = %payment_id,
+        routing_approach = ?routing_approach,
+        decision_reason = decision_reason(routing_approach.as_ref(), matched_rule.as_deref()),
+        matched_rule = ?matched_rule,
+        selected_connector = ?selected_connectors.first().map(|choice| choice.connector),
+        available_connector_count = available_connectors.len(),
+        selected_connector_count = selected_connectors.len(),
+        execution_time_ms = execution_time.as_millis(),
+        "euclid_routing: static routing decision"
+    );
+
+    metrics::STATIC_ROUTING_DECISION_TIME.record(execution_time.as_secs_f64(), &[]);
+
     let mut event = routing_events::RoutingEvent::new(
         state.tenant.tenant_id.clone(),
         String::new(),

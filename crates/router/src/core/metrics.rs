@@ -1,4 +1,4 @@
-use router_env::{counter_metric, global_meter};
+use router_env::{counter_metric, global_meter, histogram_metric_f64};
 
 global_meter!(GLOBAL_METER, "ROUTER_API");
 
@@ -112,3 +112,6 @@ counter_metric!(FINGERPRINT_SECRET_SUPERPOSITION_FETCH_COUNT, GLOBAL_METER); // 
 counter_metric!(BIN_ROUTING_LOOKUP_HIT, GLOBAL_METER); // No. of card BIN lookups that resolved a card network
 counter_metric!(BIN_ROUTING_LOOKUP_MISS, GLOBAL_METER); // No. of card BIN lookups with no matching cards_info entry
 counter_metric!(BIN_ROUTING_LOOKUP_ERROR, GLOBAL_METER); // No. of card BIN lookups that failed against the store. A sustained non-zero rate means BIN routing is silently degrading to fallback connectors
+
+// Static routing decision metrics
+histogram_metric_f64!(STATIC_ROUTING_DECISION_TIME, GLOBAL_METER); // Wall clock seconds to reach a static routing decision, including any BIN lookup and decision engine comparison
