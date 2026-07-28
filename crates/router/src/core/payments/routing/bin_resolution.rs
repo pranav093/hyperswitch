@@ -14,7 +14,10 @@
 use common_enums::CardNetwork;
 use hyperswitch_domain_models::cards_info::CardsInfoInterface;
 
-use crate::{logger, SessionState};
+use crate::{
+    core::{configs::dimension_state, metrics},
+    logger, SessionState,
+};
 
 /// Length of a standard IIN, as accepted by the `cards_info` store.
 const IIN_LENGTH: usize = 6;
@@ -63,11 +66,16 @@ pub fn plan_resolution(
 
 /// Resolve the card network, querying the `cards_info` store only when necessary.
 ///
+/// Gated by the `enable_bin_routing` configuration, which defaults to disabled. When the
+/// flag is off no lookup is performed and the network is left unresolved, so the feature
+/// can be switched off per profile without a redeploy.
+///
 /// Returns `None` when the network cannot be determined. This is not an error condition:
 /// callers are expected to proceed with an unpopulated network, which leaves BIN-based
 /// routing rules unmatched and defers to the configured fallback connectors.
 pub async fn resolve_card_network(
     state: &SessionState,
+    dimensions: &dimension_state::DimensionsWithProcessorAndProviderMerchantIdAndProfileId,
     existing_network: Option<CardNetwork>,
     raw_iin: Option<&str>,
 ) -> Option<CardNetwork> {
@@ -77,7 +85,18 @@ pub async fn resolve_card_network(
             logger::debug!("bin_routing: no card network and no usable IIN; skipping lookup");
             None
         }
-        NetworkResolution::Lookup(iin) => lookup_card_network(state, &iin).await,
+        NetworkResolution::Lookup(iin) => {
+            let is_enabled = dimensions
+                .get_enable_bin_routing(&*state.store, &state.superposition_service, None)
+                .await;
+
+            if !is_enabled {
+                logger::debug!("bin_routing: disabled by configuration; skipping lookup");
+                return None;
+            }
+
+            lookup_card_network(state, &iin).await
+        }
     }
 }
 
@@ -89,6 +108,11 @@ async fn lookup_card_network(state: &SessionState, iin: &str) -> Option<CardNetw
     match CardsInfoInterface::get_card_info(&*state.store, iin).await {
         Ok(Some(card_info)) => {
             let network = card_info.card_network;
+            if network.is_some() {
+                metrics::BIN_ROUTING_LOOKUP_HIT.add(1, &[]);
+            } else {
+                metrics::BIN_ROUTING_LOOKUP_MISS.add(1, &[]);
+            }
             logger::debug!(
                 iin_length = iin.len(),
                 network_found = network.is_some(),
@@ -97,6 +121,7 @@ async fn lookup_card_network(state: &SessionState, iin: &str) -> Option<CardNetw
             network
         }
         Ok(None) => {
+            metrics::BIN_ROUTING_LOOKUP_MISS.add(1, &[]);
             logger::debug!(
                 iin_length = iin.len(),
                 "bin_routing: no card info for IIN; card network remains unresolved"
@@ -104,6 +129,9 @@ async fn lookup_card_network(state: &SessionState, iin: &str) -> Option<CardNetw
             None
         }
         Err(error) => {
+            // A sustained error rate here means BIN routing is silently degrading to
+            // fallback connectors for every affected payment, which is otherwise invisible.
+            metrics::BIN_ROUTING_LOOKUP_ERROR.add(1, &[]);
             logger::warn!(
                 ?error,
                 iin_length = iin.len(),

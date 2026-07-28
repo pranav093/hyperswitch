@@ -10907,6 +10907,7 @@ where
                 if let Some(card_iin) = card_iin {
                     let resolved_network = routing::bin_resolution::resolve_card_network(
                         state,
+                        dimensions,
                         None,
                         Some(&card_iin),
                     )

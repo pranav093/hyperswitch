@@ -1726,7 +1726,8 @@ pub async fn perform_static_routing_v1(
 
         if let Some(card_iin) = card_iin {
             let resolved_network =
-                bin_resolution::resolve_card_network(state, None, Some(&card_iin)).await;
+                bin_resolution::resolve_card_network(state, dimensions, None, Some(&card_iin))
+                    .await;
 
             // The resolved network is a routing input and is safe to record; the BIN it was
             // derived from is card data and is deliberately not logged here or in the helper.

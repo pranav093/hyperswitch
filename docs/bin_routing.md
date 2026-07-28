@@ -44,7 +44,19 @@ the behaviour required for an unknown BIN.
 
 ## Enabling it
 
-Nothing is enabled by code. The feature is switched on by data, in two steps.
+The feature is off by default and is switched on by configuration and data, in three
+steps.
+
+### 0. Turn on the feature flag
+
+The BIN lookup is gated by `enable_bin_routing`, which **defaults to `false`**. It is a
+Superposition-backed configuration with a database fallback, resolved per profile, so it
+can be enabled for one profile at a time and turned off again without a redeploy.
+
+The database fallback key is `<profile_id>_enable_bin_routing`.
+
+While the flag is off, no lookup is performed, the card network is left unresolved, and
+routing behaves exactly as it did before this feature existed.
 
 ### 1. Seed the BIN data
 
@@ -146,15 +158,28 @@ whether a network was resolved, and the existing routing log records the final c
 list for the same request. The BIN itself is **not** logged — only its length and the
 lookup outcome — because it is card data.
 
+Three counters are emitted:
+
+| Metric | Meaning |
+|---|---|
+| `bin_routing_lookup_hit` | a lookup resolved a card network |
+| `bin_routing_lookup_miss` | no matching `cards_info` entry, or the entry carried no network |
+| `bin_routing_lookup_error` | the store query failed |
+
+**Alert on `bin_routing_lookup_error`.** Lookup failures are deliberately non-fatal, so a
+degraded `cards_info` read path does not fail payments — it silently sends every affected
+payment to the fallback connectors instead. A sustained non-zero error rate is the only
+signal that BIN routing has stopped working.
+
 ## Scope and limitations
 
 Known gaps, recorded so they are not mistaken for bugs:
 
-- **v1 payments are not enriched yet.** Enrichment runs in `perform_static_routing_v1`,
-  which serves the v2 payment path and payouts. The v1 payment path builds its own
-  routing input in `choose_connector` and reaches routing through
-  `static_dynamic_routing_v1_for_payments`, bypassing that function. BIN routing
-  therefore has no effect on v1 payments until a second enrichment call site is added.
+- **Enrichment happens at two call sites.** `perform_static_routing_v1` serves the v2
+  payment path and payouts; the v1 payment path is enriched separately in
+  `choose_connector`, because it builds its own routing input and reaches routing through
+  `static_dynamic_routing_v1_for_payments`. The two blocks are near-identical and must be
+  kept in step.
 - **BIN ranges are not supported.** Rules match a resolved *network*, not a BIN range
   such as `411111-411199`. The `card_bin` DSL key is a string value, and the interpreter
   only supports ordering comparisons on numeric keys, so ranges would require a new

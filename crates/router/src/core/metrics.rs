@@ -107,3 +107,8 @@ counter_metric!(SDK_AUTH_SESSION_VALIDATED_TOTAL, GLOBAL_METER); // No. of SDK a
 counter_metric!(SDK_AUTH_INVALID_SESSION_TOTAL, GLOBAL_METER); // No. of SDK auth requests with invalid session_id - tracked per merchant_id
 
 counter_metric!(FINGERPRINT_SECRET_SUPERPOSITION_FETCH_COUNT, GLOBAL_METER); // No. of fingerprint secret fetches from Superposition during migration fallback
+
+// BIN based routing metrics
+counter_metric!(BIN_ROUTING_LOOKUP_HIT, GLOBAL_METER); // No. of card BIN lookups that resolved a card network
+counter_metric!(BIN_ROUTING_LOOKUP_MISS, GLOBAL_METER); // No. of card BIN lookups with no matching cards_info entry
+counter_metric!(BIN_ROUTING_LOOKUP_ERROR, GLOBAL_METER); // No. of card BIN lookups that failed against the store. A sustained non-zero rate means BIN routing is silently degrading to fallback connectors
