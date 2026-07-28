@@ -271,3 +271,6 @@ creds.json
 # Nix services data
 /data
 .pre-commit-config.yaml
+
+# Claude Code — personal overrides only; the rest of .claude/ is committed
+.claude/settings.local.json
